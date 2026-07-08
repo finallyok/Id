@@ -1,5 +1,5 @@
-#ifndef BITMAP_ID_ALLOCATOR_H
-#define BITMAP_ID_ALLOCATOR_H
+#ifndef PIDLIB_H
+#define PIDLIB_H
 
 #include <stdint.h>
 #include <stddef.h>
@@ -48,4 +48,4 @@ int idFree(BitmapIdAllocator *allocator, int id);
  */
 int idAllocCapacity(const BitmapIdAllocator *allocator);
 
-#endif /* BITMAP_ID_ALLOCATOR_H */
+#endif /* PIDLIB_H */

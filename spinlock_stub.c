@@ -1,4 +1,4 @@
-#include "bitmap_id_allocator.h"
+#include "pidLib.h"
 
 /*
  * Test-only spinlock implementation using __atomic builtins.

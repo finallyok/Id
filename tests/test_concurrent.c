@@ -9,7 +9,7 @@
 #include <string.h>
 #include <assert.h>
 #include <pthread.h>
-#include "../bitmap_id_allocator.h"
+#include "../pidLib.h"
 
 /* Per-thread context: each thread collects its allocated IDs locally */
 typedef struct {

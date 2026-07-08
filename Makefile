@@ -2,7 +2,7 @@ CC      = gcc
 CFLAGS  = -std=c11 -Wall -Wextra -pthread
 LDFLAGS = -pthread
 
-SRCS    = bitmap_id_allocator.c spinlock_stub.c
+SRCS    = pidLib.c spinlock_stub.c
 OBJS    = $(SRCS:.c=.o)
 
 TEST_DIR   = tests

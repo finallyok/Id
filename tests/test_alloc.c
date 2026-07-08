@@ -9,7 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <assert.h>
-#include "../bitmap_id_allocator.h"
+#include "../pidLib.h"
 
 static void test_alloc_n1(void)
 {

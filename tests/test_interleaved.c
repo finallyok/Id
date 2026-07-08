@@ -12,7 +12,7 @@
 #include <string.h>
 #include <assert.h>
 #include <pthread.h>
-#include "../bitmap_id_allocator.h"
+#include "../pidLib.h"
 
 #define MAX_ID       200
 #define NUM_THREADS  8

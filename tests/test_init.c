@@ -14,7 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <assert.h>
-#include "../bitmap_id_allocator.h"
+#include "../pidLib.h"
 
 /* Helper: verify that bits 0..max_id-1 are all 0 (free) and trailing bits are 1 (sentinel) */
 static void verify_bitmap_state(BitmapIdAllocator *alloc, int max_id)
