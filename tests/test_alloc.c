@@ -13,7 +13,7 @@
 
 static void test_alloc_n1(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 1);
     assert(rc == 0);
 
@@ -29,7 +29,7 @@ static void test_alloc_n1(void)
 
 static void test_alloc_sequential_n64(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 64);
     assert(rc == 0);
 
@@ -48,7 +48,7 @@ static void test_alloc_sequential_n64(void)
 
 static void test_alloc_sequential_n65(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 65);
     assert(rc == 0);
 
@@ -67,7 +67,7 @@ static void test_alloc_sequential_n65(void)
 
 static void test_alloc_sequential_n128(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 128);
     assert(rc == 0);
 
@@ -86,7 +86,7 @@ static void test_alloc_sequential_n128(void)
 
 static void test_alloc_sequential_n100(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 100);
     assert(rc == 0);
 
@@ -105,7 +105,7 @@ static void test_alloc_sequential_n100(void)
 
 static void test_alloc_exhaustion_returns_minus1(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 

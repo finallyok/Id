@@ -13,7 +13,7 @@
 
 static void test_exhaust_all_returns_minus1(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 20);
     assert(rc == 0);
 
@@ -40,7 +40,7 @@ static void test_exhaust_all_returns_minus1(void)
 
 static void test_exhaust_then_free_one_recovers(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 20);
     assert(rc == 0);
 
@@ -72,7 +72,7 @@ static void test_exhaust_then_free_one_recovers(void)
 
 static void test_exhaust_then_free_multiple_recovers(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 
@@ -115,7 +115,7 @@ static void test_exhaust_then_free_multiple_recovers(void)
 
 static void test_capacity_returns_correct_value(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
 
     /* Test with N=10 */
     int rc = idAllocInit(&alloc, 10);
@@ -150,7 +150,7 @@ static void test_exhaust_cross_word_boundary(void)
      * N=65 (crosses word boundary): exhaust all, free ID 65 (in second word),
      * then alloc should recover it.
      */
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 65);
     assert(rc == 0);
 

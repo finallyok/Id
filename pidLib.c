@@ -2,7 +2,7 @@
 #include <stdlib.h>
 #include <string.h>
 
-int idAllocInit(BitmapIdAllocator *allocator, int max_id)
+int idAllocInit(idBitMap *allocator, int max_id)
 {
     if (max_id <= 0)
         return -1;
@@ -17,7 +17,7 @@ int idAllocInit(BitmapIdAllocator *allocator, int max_id)
     allocator->bitmap = bitmap;
     allocator->max_id = (unsigned int)max_id;
     allocator->num_words = num_words;
-    allocator->cursor = 0;
+    allocator->last = 0;
     allocator->allocated_count = 0;
     allocator->lock = 0;
 
@@ -35,7 +35,7 @@ int idAllocInit(BitmapIdAllocator *allocator, int max_id)
     return 0;
 }
 
-int idAlloc(BitmapIdAllocator *allocator)
+int idAlloc(idBitMap *allocator)
 {
     /* Fast-path exhaustion check: if allocated_count == max_id, no scan needed */
     unsigned int count;
@@ -43,18 +43,18 @@ int idAlloc(BitmapIdAllocator *allocator)
     if (count >= allocator->max_id)
         return -1;
 
-    /* Load the current cursor position atomically (0-based bit index) */
+    /* Load the current last position atomically (0-based bit index) */
     unsigned int cur;
-    __atomic_load(&allocator->cursor, &cur, __ATOMIC_SEQ_CST);
+    __atomic_load(&allocator->last, &cur, __ATOMIC_SEQ_CST);
 
     unsigned int max_id = allocator->max_id;
     unsigned int num_words = allocator->num_words;
 
-    /* Determine starting word and bit position from cursor */
+    /* Determine starting word and bit position from last */
     unsigned int start_word = cur / BITS_PER_WORD;
     unsigned int start_bit_pos = cur % BITS_PER_WORD;
 
-    /* Phase 1: Scan from the cursor's word through the end of the bitmap */
+    /* Phase 1: Scan from the last's word through the end of the bitmap */
     for (unsigned int w = start_word; w < num_words; w++) {
         unsigned long word;
         __atomic_load(&allocator->bitmap[w], &word, __ATOMIC_SEQ_CST);
@@ -89,10 +89,10 @@ int idAlloc(BitmapIdAllocator *allocator)
             /* Successfully claimed the bit. Increment allocated_count. */
             __atomic_fetch_add(&allocator->allocated_count, 1, __ATOMIC_SEQ_CST);
 
-            /* Advance cursor to the next position (wrap around to 0 at max_id).
+            /* Advance last to the next position (wrap around to 0 at max_id).
              * Use CAS — if it fails, another thread already advanced it, which is fine. */
             unsigned int new_cursor = (bit_idx + 1) % max_id;
-            __atomic_compare_exchange_n(&allocator->cursor, &cur, new_cursor,
+            __atomic_compare_exchange_n(&allocator->last, &cur, new_cursor,
                                         0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 
             /* Return the allocated ID (1-indexed) */
@@ -100,9 +100,9 @@ int idAlloc(BitmapIdAllocator *allocator)
         }
     }
 
-    /* Phase 2: Wrap-around — acquire spinlock, reset cursor to 0, release spinlock */
+    /* Phase 2: Wrap-around — acquire spinlock, reset last to 0, release spinlock */
     spinLock(&allocator->lock);
-    __atomic_store_n(&allocator->cursor, 0, __ATOMIC_SEQ_CST);
+    __atomic_store_n(&allocator->last, 0, __ATOMIC_SEQ_CST);
     spinUnlock(&allocator->lock);
 
     /* Re-check exhaustion after wrap (another thread may have exhausted the pool) */
@@ -160,11 +160,11 @@ int idAlloc(BitmapIdAllocator *allocator)
             /* Successfully claimed the bit. Increment allocated_count. */
             __atomic_fetch_add(&allocator->allocated_count, 1, __ATOMIC_SEQ_CST);
 
-            /* Advance cursor to the next position.
+            /* Advance last to the next position.
              * Use CAS — if it fails, another thread already advanced it. */
             unsigned int new_cursor = (bit_idx + 1) % max_id;
             unsigned int expected = 0;
-            __atomic_compare_exchange_n(&allocator->cursor, &expected, new_cursor,
+            __atomic_compare_exchange_n(&allocator->last, &expected, new_cursor,
                                         0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
 
             /* Return the allocated ID (1-indexed) */
@@ -176,7 +176,7 @@ int idAlloc(BitmapIdAllocator *allocator)
     return -1;
 }
 
-int idFree(BitmapIdAllocator *allocator, int id)
+int idFree(idBitMap *allocator, int id)
 {
     /* Validate id is in [1, max_id]; return -1 on out-of-range */
     if (id < 1 || (unsigned int)id > allocator->max_id)
@@ -208,7 +208,7 @@ int idFree(BitmapIdAllocator *allocator, int id)
     return 0;
 }
 
-int idAllocCapacity(const BitmapIdAllocator *allocator)
+int idAllocCapacity(const idBitMap *allocator)
 {
     return (int)allocator->max_id;
 }

@@ -14,7 +14,7 @@
 
 static void test_free_valid_id(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 
@@ -44,7 +44,7 @@ static void test_free_valid_id(void)
 
 static void test_free_multiple_ids(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 
@@ -91,7 +91,7 @@ static void test_free_multiple_ids(void)
 
 static void test_free_id_zero_invalid(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 
@@ -112,7 +112,7 @@ static void test_free_id_zero_invalid(void)
 
 static void test_free_id_beyond_max_invalid(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 
@@ -136,7 +136,7 @@ static void test_free_id_beyond_max_invalid(void)
 
 static void test_free_double_free(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 
@@ -167,7 +167,7 @@ static void test_free_double_free(void)
 
 static void test_free_never_allocated(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 

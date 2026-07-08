@@ -20,7 +20,7 @@
 
 /* Per-thread state: tracks which IDs this thread currently holds */
 typedef struct {
-    BitmapIdAllocator *allocator;
+    idBitMap *allocator;
     int held_ids[ITERATIONS];  /* IDs currently held (0 means slot is empty) */
     int held_count;            /* Number of IDs currently held */
     int thread_idx;
@@ -29,7 +29,7 @@ typedef struct {
 static void *thread_func(void *arg)
 {
     ThreadArg *ta = (ThreadArg *)arg;
-    BitmapIdAllocator *alloc = ta->allocator;
+    idBitMap *alloc = ta->allocator;
 
     ta->held_count = 0;
     memset(ta->held_ids, 0, sizeof(ta->held_ids));
@@ -68,7 +68,7 @@ static void *thread_func(void *arg)
  * Count the number of set bits in the bitmap, restricted to valid
  * bit positions [0, max_id - 1]. Trailing sentinel bits are excluded.
  */
-static unsigned int bitmap_popcount_valid(const BitmapIdAllocator *alloc)
+static unsigned int bitmap_popcount_valid(const idBitMap *alloc)
 {
     unsigned int count = 0;
     unsigned int max_id = alloc->max_id;
@@ -97,7 +97,7 @@ static unsigned int bitmap_popcount_valid(const BitmapIdAllocator *alloc)
 
 int main(void)
 {
-    BitmapIdAllocator allocator;
+    idBitMap allocator;
     int ret;
 
     ret = idAllocInit(&allocator, MAX_ID);

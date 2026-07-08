@@ -17,7 +17,7 @@
 #include "../pidLib.h"
 
 /* Helper: verify that bits 0..max_id-1 are all 0 (free) and trailing bits are 1 (sentinel) */
-static void verify_bitmap_state(BitmapIdAllocator *alloc, int max_id)
+static void verify_bitmap_state(idBitMap *alloc, int max_id)
 {
     unsigned int num_words = alloc->num_words;
 
@@ -44,12 +44,12 @@ static void verify_bitmap_state(BitmapIdAllocator *alloc, int max_id)
 
 static void test_init_n1(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 1);
     assert(rc == 0 && "Init with N=1 should succeed");
     assert(alloc.max_id == 1);
     assert(alloc.num_words == 1);
-    assert(alloc.cursor == 0);
+    assert(alloc.last == 0);
     assert(alloc.allocated_count == 0);
     verify_bitmap_state(&alloc, 1);
     free(alloc.bitmap);
@@ -58,12 +58,12 @@ static void test_init_n1(void)
 
 static void test_init_n64(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 64);
     assert(rc == 0 && "Init with N=64 should succeed");
     assert(alloc.max_id == 64);
     assert(alloc.num_words == 1);
-    assert(alloc.cursor == 0);
+    assert(alloc.last == 0);
     assert(alloc.allocated_count == 0);
     /* N=64 is exactly one word, no trailing sentinels */
     assert(alloc.bitmap[0] == 0UL && "Full word should be all zeros for N=64");
@@ -73,12 +73,12 @@ static void test_init_n64(void)
 
 static void test_init_n65(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 65);
     assert(rc == 0 && "Init with N=65 should succeed");
     assert(alloc.max_id == 65);
     assert(alloc.num_words == 2);
-    assert(alloc.cursor == 0);
+    assert(alloc.last == 0);
     assert(alloc.allocated_count == 0);
     verify_bitmap_state(&alloc, 65);
     /* First word should be all zeros (64 valid bits) */
@@ -92,12 +92,12 @@ static void test_init_n65(void)
 
 static void test_init_n128(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 128);
     assert(rc == 0 && "Init with N=128 should succeed");
     assert(alloc.max_id == 128);
     assert(alloc.num_words == 2);
-    assert(alloc.cursor == 0);
+    assert(alloc.last == 0);
     assert(alloc.allocated_count == 0);
     /* Both words exactly full, no trailing sentinels */
     assert(alloc.bitmap[0] == 0UL);
@@ -108,7 +108,7 @@ static void test_init_n128(void)
 
 static void test_init_n0_invalid(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     memset(&alloc, 0xAA, sizeof(alloc)); /* Fill with garbage */
     int rc = idAllocInit(&alloc, 0);
     assert(rc == -1 && "Init with N=0 should return -1");
@@ -117,7 +117,7 @@ static void test_init_n0_invalid(void)
 
 static void test_init_negative_invalid(void)
 {
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     memset(&alloc, 0xAA, sizeof(alloc)); /* Fill with garbage */
     int rc = idAllocInit(&alloc, -1);
     assert(rc == -1 && "Init with N=-1 should return -1");

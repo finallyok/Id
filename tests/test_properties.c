@@ -57,7 +57,7 @@ static int test_property1_initialization_invariant(void)
     for (int iter = 0; iter < PBT_ITERATIONS; iter++) {
         int N = pbt_rand_range(1, 10000);
 
-        BitmapIdAllocator allocator;
+        idBitMap allocator;
         int ret = idAllocInit(&allocator, N);
 
         /* Init must succeed for valid N */
@@ -69,9 +69,9 @@ static int test_property1_initialization_invariant(void)
         }
 
         /* Check cursor is 0 */
-        if (allocator.cursor != 0) {
+        if (allocator.last != 0) {
             printf("    FAIL [iter %d, N=%d]: cursor = %u, expected 0\n",
-                   iter, N, allocator.cursor);
+                   iter, N, allocator.last);
             free(allocator.bitmap);
             return 1;
         }
@@ -160,7 +160,7 @@ static int test_property2_sequential_allocation_wraparound(void)
     for (int iter = 0; iter < PBT_ITERATIONS; iter++) {
         int N = pbt_rand_range(1, 500);
 
-        BitmapIdAllocator allocator;
+        idBitMap allocator;
         int ret = idAllocInit(&allocator, N);
         if (ret != 0) {
             printf("    FAIL [iter %d, N=%d]: idAllocInit returned %d\n", iter, N, ret);
@@ -183,7 +183,7 @@ static int test_property2_sequential_allocation_wraparound(void)
 
         /* Record the current cursor and determine which IDs are free */
         unsigned int cursor;
-        __atomic_load(&allocator.cursor, &cursor, __ATOMIC_SEQ_CST);
+        __atomic_load(&allocator.last, &cursor, __ATOMIC_SEQ_CST);
 
         /* Find the expected next free ID by scanning from cursor, wrapping around */
         int expected_id = -1;
@@ -238,7 +238,7 @@ static int test_property3_cursor_advancement(void)
     for (int iter = 0; iter < PBT_ITERATIONS; iter++) {
         int N = pbt_rand_range(1, 500);
 
-        BitmapIdAllocator allocator;
+        idBitMap allocator;
         int ret = idAllocInit(&allocator, N);
         if (ret != 0) {
             printf("    FAIL [iter %d, N=%d]: idAllocInit returned %d\n",
@@ -262,7 +262,7 @@ static int test_property3_cursor_advancement(void)
             /* After allocating ID k, cursor should be k % max_id */
             unsigned int expected_cursor = (unsigned int)id % (unsigned int)N;
             unsigned int actual_cursor;
-            __atomic_load(&allocator.cursor, &actual_cursor, __ATOMIC_SEQ_CST);
+            __atomic_load(&allocator.last, &actual_cursor, __ATOMIC_SEQ_CST);
 
             if (actual_cursor != expected_cursor) {
                 printf("    FAIL [iter %d, N=%d, alloc %d]: allocated ID=%d, cursor=%u, expected=%u\n",
@@ -299,7 +299,7 @@ static int test_property4_alloc_free_roundtrip(void)
     for (int iter = 0; iter < PBT_ITERATIONS; iter++) {
         int N = pbt_rand_range(1, 200);
 
-        BitmapIdAllocator allocator;
+        idBitMap allocator;
         int ret = idAllocInit(&allocator, N);
         if (ret != 0) {
             printf("    FAIL [iter %d, N=%d]: idAllocInit returned %d\n", iter, N, ret);
@@ -422,7 +422,7 @@ static int test_property5_exhaustion_returns_minus1(void)
     for (int iter = 0; iter < PBT_ITERATIONS; iter++) {
         int N = pbt_rand_range(1, 500);
 
-        BitmapIdAllocator allocator;
+        idBitMap allocator;
         int ret = idAllocInit(&allocator, N);
         if (ret != 0) {
             printf("    FAIL [iter %d, N=%d]: idAllocInit returned %d, expected 0\n",
@@ -511,7 +511,7 @@ static int test_property6_recovery_after_exhaustion(void)
     for (int iter = 0; iter < PBT_ITERATIONS; iter++) {
         int N = pbt_rand_range(1, 200);
 
-        BitmapIdAllocator allocator;
+        idBitMap allocator;
         int ret = idAllocInit(&allocator, N);
         if (ret != 0) {
             printf("    FAIL [iter %d, N=%d]: idAllocInit returned %d, expected 0\n",
@@ -614,7 +614,7 @@ static int test_property7_double_free_detection(void)
     for (int iter = 0; iter < PBT_ITERATIONS; iter++) {
         int N = pbt_rand_range(1, 500);
 
-        BitmapIdAllocator allocator;
+        idBitMap allocator;
         int ret = idAllocInit(&allocator, N);
         if (ret != 0) {
             printf("    FAIL [iter %d, N=%d]: idAllocInit returned %d\n", iter, N, ret);
@@ -746,7 +746,7 @@ static int test_property7_double_free_detection(void)
 
 /* Per-thread context for Property 8 */
 typedef struct {
-    BitmapIdAllocator *allocator;
+    idBitMap *allocator;
     int *ids;       /* Per-thread array to collect allocated IDs */
     int  count;     /* Number of IDs this thread allocated */
     int  capacity;  /* Max capacity of ids array */
@@ -778,7 +778,7 @@ static int test_property8_concurrent_uniqueness(void)
         int thread_count = pbt_rand_range(2, 16);
 
         /* Initialize allocator */
-        BitmapIdAllocator allocator;
+        idBitMap allocator;
         int ret = idAllocInit(&allocator, N);
         if (ret != 0) {
             printf("    FAIL [iter %d, N=%d]: idAllocInit returned %d\n", iter, N, ret);

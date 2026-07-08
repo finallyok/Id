@@ -18,7 +18,7 @@ static void test_wraparound_basic(void)
      * N=10: allocate all 10, free ID 3, then allocate one more.
      * The allocator should wrap around and find the freed ID 3.
      */
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 
@@ -51,7 +51,7 @@ static void test_wraparound_multiple_freed(void)
      * The cursor after full allocation is at position 0 (wrapped).
      * The allocator should find ID 1 first (closest to cursor).
      */
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 
@@ -92,7 +92,7 @@ static void test_wraparound_cursor_mid_range(void)
      *
      * This validates Req 3.1: wrap-around finds freed early ID.
      */
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 10);
     assert(rc == 0);
 
@@ -132,7 +132,7 @@ static void test_wraparound_n65(void)
      * N=65 (crosses word boundary): allocate all, free ID 1,
      * then allocate should wrap and find it.
      */
-    BitmapIdAllocator alloc;
+    idBitMap alloc;
     int rc = idAllocInit(&alloc, 65);
     assert(rc == 0);
 

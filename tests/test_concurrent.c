@@ -13,7 +13,7 @@
 
 /* Per-thread context: each thread collects its allocated IDs locally */
 typedef struct {
-    BitmapIdAllocator *allocator;
+    idBitMap *allocator;
     int  *ids;       /* Array to store allocated IDs */
     int   count;     /* Number of IDs actually allocated */
     int   capacity;  /* Max IDs this thread could allocate */
@@ -92,7 +92,7 @@ static int run_scenario(int max_id, int num_threads, const char *label)
     fflush(stdout);
 
     /* Initialize allocator */
-    BitmapIdAllocator allocator;
+    idBitMap allocator;
     int rc = idAllocInit(&allocator, max_id);
     assert(rc == 0);
 
