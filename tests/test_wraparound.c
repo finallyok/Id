@@ -1,170 +1,119 @@
-/*
- * test_wraparound.c - Wrap-around behavior tests
+/**
+ * test_wraparound.c — Wrap-around tests for bitmap ID allocator with reserved range.
  *
- * Tests that the allocator correctly wraps around when the cursor
- * reaches the end of the bitmap and previously freed IDs are available
- * at the beginning.
- *
- * Requirements validated: 2.1, 2.3, 3.1, 3.2
+ * Tests that cursors wrap correctly within their respective ranges and
+ * do not leak into the other range.
  */
+#include "../pidLib.h"
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <assert.h>
-#include "../pidLib.h"
 
-static void test_wraparound_basic(void)
+static void test_normal_wraparound(void)
 {
-    /*
-     * N=10: allocate all 10, free ID 3, then allocate one more.
-     * The allocator should wrap around and find the freed ID 3.
-     */
     idBitMap alloc;
-    int rc = idAllocInit(&alloc, 10);
-    assert(rc == 0);
+    int ret = idAllocInit(&alloc, 20, 5);
+    assert(ret == 0);
 
-    /* Allocate all 10 IDs */
-    for (int i = 1; i <= 10; i++) {
-        int id = idAlloc(&alloc);
-        assert(id == i);
+    /* Normal range: [6, 20] = 15 IDs */
+    int normal_count = 20 - 5; /* 15 IDs */
+
+    /* Allocate all normal IDs */
+    int ids[15];
+    for (int i = 0; i < normal_count; i++) {
+        ids[i] = idAlloc(&alloc, 0);
+        assert(ids[i] >= 6 && ids[i] <= 20);
     }
 
-    /* Verify exhaustion */
-    int id = idAlloc(&alloc);
-    assert(id == -1);
+    /* Free one ID in the middle */
+    int freed_id = ids[7]; /* Some ID in the range */
+    ret = idFree(&alloc, freed_id);
+    assert(ret == 0);
 
-    /* Free ID 3 using idFree */
-    rc = idFree(&alloc, 3);
-    assert(rc == 0 && "idFree(3) should succeed");
+    /* Allocate again — should wrap and find the freed ID */
+    int new_id = idAlloc(&alloc, 0);
+    assert(new_id == freed_id);
 
-    /* Now allocate again — should wrap around and find ID 3 */
-    id = idAlloc(&alloc);
-    assert(id == 3 && "Wrap-around should find freed ID 3");
+    /* Must still be in normal range */
+    assert(new_id >= 6 && new_id <= 20);
 
     free(alloc.bitmap);
-    printf("  PASS: test_wraparound_basic\n");
+    printf("  PASS: normal range wrap-around within [M+1, N]\n");
 }
 
-static void test_wraparound_multiple_freed(void)
+static void test_reserved_wraparound(void)
 {
-    /*
-     * N=10: allocate all, free IDs 1 and 5, then allocate.
-     * The cursor after full allocation is at position 0 (wrapped).
-     * The allocator should find ID 1 first (closest to cursor).
-     */
     idBitMap alloc;
-    int rc = idAllocInit(&alloc, 10);
-    assert(rc == 0);
+    int ret = idAllocInit(&alloc, 20, 5);
+    assert(ret == 0);
 
-    /* Allocate all 10 IDs */
-    for (int i = 1; i <= 10; i++) {
-        int id = idAlloc(&alloc);
-        assert(id == i);
+    /* Reserved range: [0, 5] = 6 IDs */
+    int reserved_count = 5 + 1; /* 6 IDs */
+
+    /* Allocate all reserved IDs */
+    int ids[6];
+    for (int i = 0; i < reserved_count; i++) {
+        ids[i] = idAlloc(&alloc, 1);
+        assert(ids[i] >= 0 && ids[i] <= 5);
     }
 
-    /* Free ID 1 and ID 5 using idFree */
-    rc = idFree(&alloc, 1);
-    assert(rc == 0 && "idFree(1) should succeed");
-    rc = idFree(&alloc, 5);
-    assert(rc == 0 && "idFree(5) should succeed");
+    /* Free one ID */
+    int freed_id = ids[3];
+    ret = idFree(&alloc, freed_id);
+    assert(ret == 0);
 
-    /* Allocate — cursor is at 0 (after last alloc of ID 10, cursor = (9+1)%10 = 0) */
-    int id = idAlloc(&alloc);
-    assert(id == 1 && "Should find ID 1 first (at cursor position 0)");
+    /* Allocate again — should wrap and find the freed ID */
+    int new_id = idAlloc(&alloc, 1);
+    assert(new_id == freed_id);
 
-    /* Next alloc should find ID 5 */
-    id = idAlloc(&alloc);
-    assert(id == 5 && "Should find ID 5 next");
-
-    /* Now exhausted again */
-    id = idAlloc(&alloc);
-    assert(id == -1);
+    /* Must still be in reserved range */
+    assert(new_id >= 0 && new_id <= 5);
 
     free(alloc.bitmap);
-    printf("  PASS: test_wraparound_multiple_freed\n");
+    printf("  PASS: reserved range wrap-around within [0, M]\n");
 }
 
-static void test_wraparound_cursor_mid_range(void)
+static void test_wrap_does_not_leak(void)
 {
-    /*
-     * N=10: allocate 7 IDs (cursor now at position 7, i.e., next is ID 8).
-     * Free ID 2. Allocate next 3 IDs (8, 9, 10).
-     * Then allocate one more — should wrap and find ID 2.
-     *
-     * This validates Req 3.1: wrap-around finds freed early ID.
-     */
     idBitMap alloc;
-    int rc = idAllocInit(&alloc, 10);
-    assert(rc == 0);
+    int ret = idAllocInit(&alloc, 20, 5);
+    assert(ret == 0);
 
-    /* Allocate 7 IDs (1..7) */
-    for (int i = 1; i <= 7; i++) {
-        int id = idAlloc(&alloc);
-        assert(id == i);
+    /* Exhaust all normal IDs */
+    int normal_count = 20 - 5;
+    for (int i = 0; i < normal_count; i++) {
+        int id = idAlloc(&alloc, 0);
+        assert(id >= 6 && id <= 20);
     }
 
-    /* Free ID 2 using idFree */
-    rc = idFree(&alloc, 2);
-    assert(rc == 0 && "idFree(2) should succeed");
+    /* Normal is exhausted — should not return reserved IDs */
+    int id = idAlloc(&alloc, 0);
+    assert(id == -1);
 
-    /* Allocate next 3: should get 8, 9, 10 (scan forward from cursor) */
-    int id = idAlloc(&alloc);
-    assert(id == 8);
-    id = idAlloc(&alloc);
-    assert(id == 9);
-    id = idAlloc(&alloc);
-    assert(id == 10);
+    /* Reserved should still be available */
+    id = idAlloc(&alloc, 1);
+    assert(id >= 0 && id <= 5);
 
-    /* Now allocate one more — cursor is at 0, should wrap and find ID 2 */
-    id = idAlloc(&alloc);
-    assert(id == 2 && "After wrap, should find freed ID 2");
+    /* Exhaust reserved */
+    for (int i = 1; i <= 5; i++) {
+        int rid = idAlloc(&alloc, 1);
+        assert(rid >= 0 && rid <= 5);
+    }
 
-    /* Now exhausted */
-    id = idAlloc(&alloc);
+    /* Reserved exhausted — should not return normal IDs */
+    id = idAlloc(&alloc, 1);
     assert(id == -1);
 
     free(alloc.bitmap);
-    printf("  PASS: test_wraparound_cursor_mid_range\n");
-}
-
-static void test_wraparound_n65(void)
-{
-    /*
-     * N=65 (crosses word boundary): allocate all, free ID 1,
-     * then allocate should wrap and find it.
-     */
-    idBitMap alloc;
-    int rc = idAllocInit(&alloc, 65);
-    assert(rc == 0);
-
-    /* Allocate all 65 IDs */
-    for (int i = 1; i <= 65; i++) {
-        int id = idAlloc(&alloc);
-        assert(id == i);
-    }
-
-    /* Verify exhaustion */
-    int id = idAlloc(&alloc);
-    assert(id == -1);
-
-    /* Free ID 1 using idFree */
-    rc = idFree(&alloc, 1);
-    assert(rc == 0 && "idFree(1) should succeed");
-
-    /* Allocate — should wrap and find ID 1 */
-    id = idAlloc(&alloc);
-    assert(id == 1 && "Wrap-around across word boundary should find freed ID 1");
-
-    free(alloc.bitmap);
-    printf("  PASS: test_wraparound_n65\n");
+    printf("  PASS: wrap does not leak into other range\n");
 }
 
 int main(void)
 {
-    printf("test_wraparound: Running wrap-around behavior tests...\n");
-    test_wraparound_basic();
-    test_wraparound_multiple_freed();
-    test_wraparound_cursor_mid_range();
-    test_wraparound_n65();
-    printf("test_wraparound: ALL PASSED\n");
+    printf("=== test_wraparound ===\n");
+    test_normal_wraparound();
+    test_reserved_wraparound();
+    test_wrap_does_not_leak();
+    printf("=== ALL PASSED ===\n");
     return 0;
 }

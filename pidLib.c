@@ -2,12 +2,80 @@
 #include <stdlib.h>
 #include <string.h>
 
-int idAllocInit(idBitMap *allocator, int max_id)
+/**
+ * Internal helper: scan a contiguous range [range_start, range_end] of the bitmap
+ * starting from *cursor_ptr, wrapping within the range. Returns the allocated bit
+ * index on success, or -1 if the entire range is exhausted.
+ */
+static int scan_and_alloc(idBitMap *alloc,
+                          unsigned int range_start,
+                          unsigned int range_end,
+                          unsigned int *cursor_ptr)
 {
-    if (max_id <= 0)
+    unsigned int cur;
+    __atomic_load(cursor_ptr, &cur, __ATOMIC_SEQ_CST);
+
+    unsigned int range_size = range_end - range_start + 1;
+
+    for (unsigned int i = 0; i < range_size; i++) {
+        unsigned int bit_idx = range_start + ((cur - range_start + i) % range_size);
+        unsigned int word_idx = bit_idx / BITS_PER_WORD;
+        unsigned int bit_pos = bit_idx % BITS_PER_WORD;
+        unsigned long mask = 1UL << bit_pos;
+
+        /* Load the word atomically */
+        unsigned long word;
+        __atomic_load(&alloc->bitmap[word_idx], &word, __ATOMIC_SEQ_CST);
+
+        /* If the entire word is fully allocated, skip remaining bits in this word */
+        if (word == ~0UL) {
+            /* Advance i to skip past the remaining bits in this word that fall
+             * within our range. Calculate next bit_idx at the start of next word. */
+            unsigned int next_word_start = (word_idx + 1) * BITS_PER_WORD;
+            if (next_word_start <= range_end) {
+                /* How many positions to skip: from current bit_idx to next_word_start - 1 */
+                unsigned int skip = next_word_start - bit_idx - 1;
+                i += skip;
+            }
+            continue;
+        }
+
+        /* Check if this specific bit is free */
+        if (word & mask)
+            continue; /* Bit is set (allocated), try next */
+
+        /* Attempt to claim this bit atomically */
+        unsigned long old = __atomic_fetch_or(&alloc->bitmap[word_idx], mask, __ATOMIC_SEQ_CST);
+
+        if (old & mask) {
+            /* Lost the race — another thread claimed it first */
+            continue;
+        }
+
+        /* Success: advance cursor via CAS */
+        unsigned int new_cursor = (bit_idx >= range_end) ? range_start : bit_idx + 1;
+        __atomic_compare_exchange_n(cursor_ptr, &cur, new_cursor,
+                                    0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+
+        /* Increment allocated_count */
+        __atomic_fetch_add(&alloc->allocated_count, 1, __ATOMIC_SEQ_CST);
+
+        return (int)bit_idx;
+    }
+
+    /* Full range scanned, no free bit found */
+    return -1;
+}
+
+int idAllocInit(idBitMap *allocator, int max_id, int reserved_end)
+{
+    /* Validate parameters */
+    if (max_id <= 0 || reserved_end < 0 || reserved_end >= max_id)
         return -1;
 
-    unsigned int num_words = BITMAP_WORDS(max_id);
+    /* Total IDs = max_id + 1 (IDs 0 through max_id) */
+    unsigned int total_ids = (unsigned int)max_id + 1;
+    unsigned int num_words = BITMAP_WORDS(total_ids);
 
     /* Allocate and zero-initialize the bitmap array */
     unsigned long *bitmap = (unsigned long *)calloc(num_words, sizeof(unsigned long));
@@ -16,16 +84,15 @@ int idAllocInit(idBitMap *allocator, int max_id)
 
     allocator->bitmap = bitmap;
     allocator->max_id = (unsigned int)max_id;
+    allocator->reserved_end = (unsigned int)reserved_end;
     allocator->num_words = num_words;
-    allocator->last = 0;
+    allocator->reserved_cursor = 0;
+    allocator->normal_cursor = (unsigned int)reserved_end + 1;
     allocator->allocated_count = 0;
     allocator->lock = 0;
 
-    /* Pre-set trailing sentinel bits in the last word.
-     * If max_id is not word-aligned, bits at positions max_id%BITS_PER_WORD
-     * through BITS_PER_WORD-1 in the last word must be set to 1.
-     */
-    unsigned int trailing_bits = (unsigned int)max_id % BITS_PER_WORD;
+    /* Set sentinel bits for positions beyond max_id in the last word */
+    unsigned int trailing_bits = total_ids % BITS_PER_WORD;
     if (trailing_bits != 0) {
         /* Create a mask with bits [trailing_bits .. BITS_PER_WORD-1] set to 1 */
         unsigned long sentinel_mask = ~((1UL << trailing_bits) - 1);
@@ -35,168 +102,39 @@ int idAllocInit(idBitMap *allocator, int max_id)
     return 0;
 }
 
-int idAlloc(idBitMap *allocator)
+int idAlloc(idBitMap *allocator, int isReserve)
 {
-    /* Fast-path exhaustion check: if allocated_count == max_id, no scan needed */
-    unsigned int count;
-    __atomic_load(&allocator->allocated_count, &count, __ATOMIC_SEQ_CST);
-    if (count >= allocator->max_id)
-        return -1;
-
-    /* Load the current last position atomically (0-based bit index) */
-    unsigned int cur;
-    __atomic_load(&allocator->last, &cur, __ATOMIC_SEQ_CST);
-
-    unsigned int max_id = allocator->max_id;
-    unsigned int num_words = allocator->num_words;
-
-    /* Determine starting word and bit position from last */
-    unsigned int start_word = cur / BITS_PER_WORD;
-    unsigned int start_bit_pos = cur % BITS_PER_WORD;
-
-    /* Phase 1: Scan from the last's word through the end of the bitmap */
-    for (unsigned int w = start_word; w < num_words; w++) {
-        unsigned long word;
-        __atomic_load(&allocator->bitmap[w], &word, __ATOMIC_SEQ_CST);
-
-        /* If word is fully allocated, skip to next word */
-        if (word == ~0UL)
-            continue;
-
-        /* Determine the starting bit position within this word */
-        unsigned int bit_start = (w == start_word) ? start_bit_pos : 0;
-
-        for (unsigned int bit_pos = bit_start; bit_pos < BITS_PER_WORD; bit_pos++) {
-            unsigned long mask = 1UL << bit_pos;
-
-            /* Check if this bit position corresponds to a valid ID */
-            unsigned int bit_idx = w * BITS_PER_WORD + bit_pos;
-            if (bit_idx >= max_id)
-                break; /* Past valid range, move to wrap-around phase */
-
-            /* Check if bit appears free in our loaded word */
-            if (word & mask)
-                continue; /* Bit is set (allocated), try next */
-
-            /* Attempt to claim this bit atomically */
-            unsigned long old = __atomic_fetch_or(&allocator->bitmap[w], mask, __ATOMIC_SEQ_CST);
-
-            if (old & mask) {
-                /* Bit was already set by another thread (contention), try next bit */
-                continue;
-            }
-
-            /* Successfully claimed the bit. Increment allocated_count. */
-            __atomic_fetch_add(&allocator->allocated_count, 1, __ATOMIC_SEQ_CST);
-
-            /* Advance last to the next position (wrap around to 0 at max_id).
-             * Use CAS — if it fails, another thread already advanced it, which is fine. */
-            unsigned int new_cursor = (bit_idx + 1) % max_id;
-            __atomic_compare_exchange_n(&allocator->last, &cur, new_cursor,
-                                        0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-
-            /* Return the allocated ID (1-indexed) */
-            return (int)(bit_idx + 1);
-        }
+    if (isReserve != 0) {
+        return scan_and_alloc(allocator, 0, allocator->reserved_end,
+                              &allocator->reserved_cursor);
+    } else {
+        return scan_and_alloc(allocator, allocator->reserved_end + 1,
+                              allocator->max_id, &allocator->normal_cursor);
     }
-
-    /* Phase 2: Wrap-around — reset last to 0 atomically */
-    __atomic_store_n(&allocator->last, 0, __ATOMIC_SEQ_CST);
-
-    /* Re-check exhaustion after wrap (another thread may have exhausted the pool) */
-    __atomic_load(&allocator->allocated_count, &count, __ATOMIC_SEQ_CST);
-    if (count >= max_id)
-        return -1;
-
-    /* Scan from word 0 up to and including the original start_word */
-    unsigned int wrap_end_word = start_word;
-    /* Include the start_word since we may have started mid-word originally */
-    for (unsigned int w = 0; w <= wrap_end_word && w < num_words; w++) {
-        unsigned long word;
-        __atomic_load(&allocator->bitmap[w], &word, __ATOMIC_SEQ_CST);
-
-        /* If word is fully allocated, skip to next word */
-        if (word == ~0UL)
-            continue;
-
-        /* For the last word in the wrap scan (the original start_word),
-         * scan all bits up to and including the original start_bit_pos
-         * to cover any bits we may have skipped in phase 1. Actually,
-         * scan the entire word — if we find a free bit anywhere in the
-         * start_word that we missed, we should claim it. */
-        unsigned int bit_end = BITS_PER_WORD;
-        if (w == wrap_end_word) {
-            /* Scan up to (but not past) the start_bit_pos we originally began at,
-             * since bits at and after start_bit_pos were already scanned in phase 1.
-             * However, if start_bit_pos is 0, we already scanned from the beginning
-             * of this word in phase 1, so skip it entirely. */
-            if (start_bit_pos == 0 && w == start_word)
-                break;
-            bit_end = start_bit_pos;
-        }
-
-        for (unsigned int bit_pos = 0; bit_pos < bit_end; bit_pos++) {
-            unsigned long mask = 1UL << bit_pos;
-
-            /* Check if this bit position corresponds to a valid ID */
-            unsigned int bit_idx = w * BITS_PER_WORD + bit_pos;
-            if (bit_idx >= max_id)
-                return -1; /* Past valid range */
-
-            /* Check if bit appears free in our loaded word */
-            if (word & mask)
-                continue; /* Bit is set (allocated), try next */
-
-            /* Attempt to claim this bit atomically */
-            unsigned long old = __atomic_fetch_or(&allocator->bitmap[w], mask, __ATOMIC_SEQ_CST);
-
-            if (old & mask) {
-                /* Bit was already set by another thread (contention), try next bit */
-                continue;
-            }
-
-            /* Successfully claimed the bit. Increment allocated_count. */
-            __atomic_fetch_add(&allocator->allocated_count, 1, __ATOMIC_SEQ_CST);
-
-            /* Advance last to the next position.
-             * Use CAS — if it fails, another thread already advanced it. */
-            unsigned int new_cursor = (bit_idx + 1) % max_id;
-            unsigned int expected = 0;
-            __atomic_compare_exchange_n(&allocator->last, &expected, new_cursor,
-                                        0, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
-
-            /* Return the allocated ID (1-indexed) */
-            return (int)(bit_idx + 1);
-        }
-    }
-
-    /* Full wrap-around scan completed, no free bit found */
-    return -1;
 }
 
 int idFree(idBitMap *allocator, int id)
 {
-    /* Validate id is in [1, max_id]; return -1 on out-of-range */
-    if (id < 1 || (unsigned int)id > allocator->max_id)
+    /* Validate id is in [0, max_id] */
+    if (id < 0 || (unsigned int)id > allocator->max_id)
         return -1;
 
-    /* Compute bit index, word index, and mask */
-    unsigned int bit_idx = (unsigned int)(id - 1);
+    /* Compute bit index (direct, 0-indexed) */
+    unsigned int bit_idx = (unsigned int)id;
     unsigned int word_idx = bit_idx / BITS_PER_WORD;
     unsigned int bit_pos = bit_idx % BITS_PER_WORD;
     unsigned long mask = 1UL << bit_pos;
 
-    /* Read the current word atomically; if bit is already 0, it's a double-free */
+    /* Load word atomically; if bit is already 0, it's a double-free */
     unsigned long word;
     __atomic_load(&allocator->bitmap[word_idx], &word, __ATOMIC_SEQ_CST);
     if ((word & mask) == 0)
         return -2;
 
-    /* Clear the bit atomically. The old value tells us if we actually cleared it
-     * or if another thread beat us to it (concurrent double-free). */
+    /* Clear the bit atomically */
     unsigned long old = __atomic_fetch_and(&allocator->bitmap[word_idx], ~mask, __ATOMIC_SEQ_CST);
     if ((old & mask) == 0) {
-        /* Bit was already 0 when we performed the fetch_and — another thread freed it first */
+        /* Bit was already 0 when we performed the fetch_and — race condition */
         return -2;
     }
 
@@ -208,5 +146,5 @@ int idFree(idBitMap *allocator, int id)
 
 int idAllocCapacity(const idBitMap *allocator)
 {
-    return (int)allocator->max_id;
+    return (int)allocator->max_id + 1;
 }

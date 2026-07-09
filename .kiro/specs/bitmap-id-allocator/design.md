@@ -1,341 +1,257 @@
-# Design Document: Bitmap ID Allocator
+# Design Document: Bitmap ID Allocator with Reserved Range
 
 ## Overview
 
-This document describes the design of a bitmap-based integer ID allocator implemented in C. The allocator manages a pool of IDs in the range [1, N] using a compact bitmap data structure. It provides O(N/word_size) allocation via sequential scanning with wrap-around, and O(1) deallocation. Thread safety is achieved through GCC/Clang `__atomic` builtins for bitmap manipulation and cursor advancement, with a spinlock fallback (`spinLock`) for compound operations that cannot be made atomic with builtins alone.
+This design extends the existing bitmap-based ID allocator to support two distinct allocation ranges sharing a single bitmap: a **reserved range** [0, M] and a **normal range** [M+1, N]. The key changes from the current implementation are:
 
-### Design Decisions
+1. **0-indexed IDs** — IDs are returned directly as bit indices [0, N], replacing the previous 1-indexed [1, N] scheme.
+2. **Dual cursors** — Separate cursor variables for the reserved and normal ranges, each wrapping independently within its own bounds.
+3. **`isReserve` parameter** — A new parameter on the allocation function selects which range to allocate from.
+4. **Retain lock-free atomics** — Continue using `__atomic` builtins (no spinlocks) for thread safety.
 
-1. **Bitmap word size**: Use `unsigned long` (typically 64-bit) as the bitmap word type. This enables scanning 64 IDs per atomic load and leverages hardware word-width operations.
-
-2. **1-indexed ID to 0-indexed bit mapping**: ID `k` maps to bit index `k - 1` in the bitmap. This avoids wasting bit 0 or introducing off-by-one complexity.
-
-3. **Cursor as atomic integer**: The cursor is stored as an `unsigned int` accessed via `__atomic` builtins, tracking the next bit index (0-based) to scan. Advancement uses `__atomic_compare_exchange` (CAS) to handle concurrent updates without locks.
-
-4. **Lock-free bitmap set/clear**: Individual bit set (allocate) and clear (free) operations use `__atomic_fetch_or` and `__atomic_fetch_and` respectively, which are single atomic read-modify-write operations.
-
-5. **Spinlock for scan-then-claim atomicity**: The scan loop (finding a free bit and claiming it) uses atomic test-and-set per word. If contention is detected (CAS failure on the bit), the thread retries without a lock. The spinlock is reserved for cases where the full scan plus cursor wrap-around must be serialized to guarantee progress (e.g., near-exhaustion scenarios where CAS-only retry loops could livelock).
-
-6. **Exhaustion detection**: A separate atomic counter tracks the number of currently allocated IDs. When `allocated_count == N`, return -1 immediately without scanning. This avoids the full-scan cost on exhausted pools.
-
-7. **Trailing bit sentinels**: Bits beyond position N-1 in the last bitmap word are pre-set to 1 during initialization. This simplifies scanning logic by ensuring out-of-range bits are never mistaken for free IDs.
+The bitmap representation remains unchanged: bit 0 = free, bit 1 = allocated, with sentinel bits set beyond position N in the last word.
 
 ## Architecture
 
 ```mermaid
 graph TD
-    A[Caller Thread] -->|idAlloc / idFree| B[Public API Layer]
-    B --> C{Operation Type}
-    C -->|Allocate| D[Sequential Scanner]
-    C -->|Free| E[Bitmap Clear]
-    D --> F[Atomic Bitmap Operations]
-    D --> G[Atomic Cursor CAS]
-    D --> H[SpinLock - fallback]
-    E --> F
-    F --> I[Bitmap Array - unsigned long words]
-    G --> J[Cursor - atomic unsigned int]
-    H --> K[spinLock / spinUnlock]
+    A[Caller] -->|idAlloc\(alloc, isReserve\)| B{isReserve?}
+    B -->|!= 0| C[Scan reserved range: 0..M]
+    B -->|== 0| D[Scan normal range: M+1..N]
+    C --> E[Atomic fetch_or to claim bit]
+    D --> E
+    E --> F[Advance respective cursor via CAS]
+    F --> G[Return allocated ID]
+
+    A -->|idFree\(alloc, id\)| H{id in 0..N?}
+    H -->|Yes| I[Atomic fetch_and to clear bit]
+    H -->|No| J[Return error]
+    I --> K[Return success or double-free error]
 ```
 
-### Component Interaction Flow (Allocation)
-
-```mermaid
-sequenceDiagram
-    participant Caller
-    participant API as idAlloc()
-    participant Scanner as Sequential Scanner
-    participant Bitmap as Atomic Bitmap
-    participant Cursor as Atomic Cursor
-
-    Caller->>API: idAlloc(allocator)
-    API->>API: atomic_load(allocated_count)
-    alt allocated_count == max_id
-        API-->>Caller: return -1 (exhausted)
-    end
-    API->>Cursor: atomic_load(cursor)
-    API->>Scanner: scan from cursor position
-    loop For each word in bitmap (with wrap-around)
-        Scanner->>Bitmap: atomic_load(word)
-        alt Free bit found in word
-            Scanner->>Bitmap: atomic_fetch_or(bit_mask)
-            alt Bit was 0 (claim succeeded)
-                Scanner->>Cursor: atomic_compare_exchange(old, new_pos)
-                Scanner->>API: atomic_fetch_add(allocated_count, 1)
-                Scanner-->>Caller: return ID (bit_idx + 1)
-            else Bit was 1 (contention, already claimed)
-                Scanner->>Scanner: retry next bit
-            end
-        end
-    end
-    alt Full wrap-around completed, no free bit
-        API-->>Caller: return -1
-    end
-```
-
-### Component Interaction Flow (Free)
-
-```mermaid
-sequenceDiagram
-    participant Caller
-    participant API as idFree()
-    participant Bitmap as Atomic Bitmap
-
-    Caller->>API: idFree(allocator, id)
-    API->>API: validate id in [1, max_id]
-    alt id out of range
-        API-->>Caller: return -1 (invalid)
-    end
-    API->>Bitmap: atomic_load(word) & bit_mask
-    alt Bit is 0 (already free)
-        API-->>Caller: return -2 (double-free)
-    end
-    API->>Bitmap: atomic_fetch_and(~bit_mask)
-    alt Bit was 1 (successfully cleared)
-        API->>API: atomic_fetch_sub(allocated_count, 1)
-        API-->>Caller: return 0 (success)
-    else Bit was 0 (race: someone else freed it)
-        API-->>Caller: return -2 (double-free)
-    end
-```
+The allocator is a single `idBitMap` struct containing one shared bitmap array and two independent cursors. The `idAlloc` function accepts an `isReserve` flag that determines which sub-range and cursor to use.
 
 ## Components and Interfaces
 
-### Public API
+### Modified Struct: `idBitMap`
 
 ```c
-#include <stdint.h>
-
-/* Opaque allocator handle */
-typedef struct BitmapIdAllocator BitmapIdAllocator;
-
-/**
- * Initialize an allocator for IDs in range [1, max_id].
- * Returns 0 on success, -1 on invalid max_id (zero or negative).
- * Caller must provide pre-allocated memory via the allocator pointer.
- */
-int idAllocInit(BitmapIdAllocator *allocator, int max_id);
-
-/**
- * Allocate the next available ID.
- * Returns the allocated ID (1..max_id) or -1 if all IDs are exhausted.
- * Thread-safe: may be called concurrently from multiple threads.
- */
-int idAlloc(BitmapIdAllocator *allocator);
-
-/**
- * Free a previously allocated ID, making it available for reuse.
- * Returns 0 on success.
- * Returns -1 if id is out of range [1, max_id].
- * Returns -2 if id is already free (double-free).
- * Thread-safe: may be called concurrently from multiple threads.
- */
-int idFree(BitmapIdAllocator *allocator, int id);
-
-/**
- * Return the configured max_id (capacity).
- */
-int idAllocCapacity(const BitmapIdAllocator *allocator);
+typedef struct idBitMap {
+    unsigned long  *bitmap;           /* Bitmap array, each bit = one ID slot */
+    unsigned int    max_id;           /* Maximum ID value (N); valid IDs are [0, N] */
+    unsigned int    reserved_end;     /* Boundary M; reserved range is [0, M] */
+    unsigned int    num_words;        /* Number of unsigned long words in bitmap */
+    unsigned int    normal_cursor;    /* Next scan position for normal range [M+1, N] */
+    unsigned int    reserved_cursor;  /* Next scan position for reserved range [0, M] */
+    unsigned int    allocated_count;  /* Total currently allocated IDs (both ranges) */
+    int             lock;             /* Spinlock variable (retained for API compat, unused) */
+} idBitMap;
 ```
 
-### Internal Components
+Key changes from current struct:
+- `last` → split into `normal_cursor` and `reserved_cursor`
+- Added `reserved_end` field (stores M)
+- `max_id` semantics change: now represents N where valid IDs are [0, N] (total of N+1 IDs)
+
+### API Functions
 
 ```c
-/* External spinlock interface (assumed provided) */
-extern void spinLock(int *lock);
-extern void spinUnlock(int *lock);
+/**
+ * Initialize allocator for IDs in range [0, N] with reserved boundary M.
+ * Reserved range: [0, M], Normal range: [M+1, N].
+ * Returns 0 on success, -1 on invalid parameters (N<=0, M<0, M>=N).
+ */
+int idAllocInit(idBitMap *allocator, int max_id, int reserved_end);
+
+/**
+ * Allocate an ID from the specified range.
+ * isReserve != 0: allocate from [0, M]
+ * isReserve == 0: allocate from [M+1, N]
+ * Returns allocated ID (0..N) or -1 if range is exhausted.
+ * Thread-safe via atomic operations.
+ */
+int idAlloc(idBitMap *allocator, int isReserve);
+
+/**
+ * Free a previously allocated ID.
+ * Returns 0 on success, -1 if id out of [0, N], -2 if double-free.
+ * Thread-safe via atomic operations.
+ */
+int idFree(idBitMap *allocator, int id);
+
+/**
+ * Return the total capacity (N+1 total IDs: 0 through N).
+ */
+int idAllocCapacity(const idBitMap *allocator);
 ```
 
-| Component | Responsibility |
-|-----------|---------------|
-| `BitmapIdAllocator` struct | Holds bitmap array, cursor, config, lock, and allocated count |
-| Sequential Scanner | Scans bitmap words starting from cursor, wraps around to find free bit |
-| Atomic Bitmap Ops | `__atomic_fetch_or` for set, `__atomic_fetch_and` for clear, `__atomic_load` for read |
-| Cursor Advancement | `__atomic_compare_exchange` for lock-free cursor update |
-| Allocated Counter | `__atomic_fetch_add` / `__atomic_fetch_sub` for fast exhaustion check |
-| SpinLock Guard | Serializes compound operations when lock-free approach cannot guarantee progress |
+### Internal Scan Algorithm (for both ranges)
+
+The scan logic is parameterized by `(range_start, range_end, cursor_ptr)`:
+
+```
+scan_and_alloc(allocator, range_start, range_end, cursor_ptr):
+    1. Load *cursor_ptr atomically → cur
+    2. Compute range_size = range_end - range_start + 1
+    3. For i in 0..range_size-1:
+         bit_idx = range_start + ((cur - range_start + i) % range_size)
+         word_idx = bit_idx / BITS_PER_WORD
+         bit_pos  = bit_idx % BITS_PER_WORD
+         mask     = 1UL << bit_pos
+         
+         Load bitmap[word_idx] atomically → word
+         If word is all-ones, skip to next word boundary
+         If (word & mask) != 0, continue  // bit already set
+         
+         old = atomic_fetch_or(&bitmap[word_idx], mask)
+         If (old & mask) != 0, continue   // lost race
+         
+         // Success: advance cursor
+         new_cursor = (bit_idx + 1 > range_end) ? range_start : bit_idx + 1
+         atomic_compare_exchange(cursor_ptr, &cur, new_cursor)
+         atomic_fetch_add(&allocated_count, 1)
+         return bit_idx
+    4. Return -1  // range exhausted
+```
 
 ## Data Models
 
-### BitmapIdAllocator Structure
+### Bitmap Layout
 
-```c
-#include <stdint.h>
-#include <stddef.h>
-
-#define BITS_PER_WORD (sizeof(unsigned long) * 8)
-#define BITMAP_WORDS(n) (((n) + BITS_PER_WORD - 1) / BITS_PER_WORD)
-
-typedef struct BitmapIdAllocator {
-    unsigned long  *bitmap;          /* Bitmap array, each bit = one ID slot */
-    unsigned int    max_id;          /* Maximum ID value (N) */
-    unsigned int    num_words;       /* Number of unsigned long words in bitmap */
-    unsigned int    cursor;          /* Next scan position (0-based bit index), accessed atomically */
-    unsigned int    allocated_count; /* Number of currently allocated IDs, accessed atomically */
-    int             lock;            /* Spinlock variable for fallback serialization */
-} BitmapIdAllocator;
+```
+Bit index:  0   1   2   ...  M   M+1  M+2  ...  N   N+1 ... (word boundary)
+            |--- reserved ---|   |---- normal ----|   |-- sentinel bits --|
 ```
 
-### Bit Mapping
+- Total bits needed: N + 1 (IDs 0 through N)
+- Number of words: `BITMAP_WORDS(N + 1)` = `((N + 1) + BITS_PER_WORD - 1) / BITS_PER_WORD`
+- Sentinel bits: positions N+1 through end of last word are set to 1
 
-| Concept | Formula |
-|---------|---------|
-| ID to bit index | `bit_idx = id - 1` |
-| Bit index to word index | `word_idx = bit_idx / BITS_PER_WORD` |
-| Bit index to bit position within word | `bit_pos = bit_idx % BITS_PER_WORD` |
-| Bit mask for a position | `mask = 1UL << bit_pos` |
-| ID from bit index | `id = bit_idx + 1` |
+### Cursor Semantics
 
-### State Invariants
+| Cursor | Initial Value | Range | Wrap Target |
+|--------|--------------|-------|-------------|
+| `reserved_cursor` | 0 | [0, M] | 0 (wraps after M) |
+| `normal_cursor` | M+1 | [M+1, N] | M+1 (wraps after N) |
 
-- `bitmap[word_idx] & (1UL << bit_pos)` is nonzero ⟺ ID `bit_idx + 1` is allocated
-- `0 <= cursor < max_id` always holds
-- `allocated_count <= max_id` always holds
-- `allocated_count` equals the popcount of all bitmap words (restricted to valid bit positions 0..max_id-1)
-- Trailing bits in the last word (positions ≥ max_id % BITS_PER_WORD) are always set to 1
+Each cursor stores the next bit index to attempt. After successfully allocating bit_idx `k`:
+- If `k == range_end`: cursor wraps to `range_start`
+- Otherwise: cursor advances to `k + 1`
 
-### Memory Layout
+### Error Codes
 
-The bitmap array is allocated as part of initialization. For `N` IDs:
-- Bitmap size: `BITMAP_WORDS(N)` words × `sizeof(unsigned long)` bytes
-- For 64-bit `unsigned long`: `ceil(N / 64) * 8` bytes
-- Total struct overhead: ~32 bytes + bitmap size
-- Trailing bits in the last word (bit positions ≥ N mod BITS_PER_WORD, if N is not word-aligned) are pre-set to 1 to act as sentinels, preventing false allocation of non-existent IDs
+| Return Value | Meaning |
+|-------------|---------|
+| >= 0 | Successfully allocated ID |
+| -1 | Range exhausted (idAlloc) or invalid ID (idFree) |
+| -2 | Double-free detected (idFree) |
 
 ## Correctness Properties
 
-*A property is a characteristic or behavior that should hold true across all valid executions of a system—essentially, a formal statement about what the system should do. Properties serve as the bridge between human-readable specifications and machine-verifiable correctness guarantees.*
+*A property is a characteristic or behavior that should hold true across all valid executions of a system — essentially, a formal statement about what the system should do. Properties serve as the bridge between human-readable specifications and machine-verifiable correctness guarantees.*
 
 ### Property 1: Initialization Invariant
 
-*For any* valid N (N > 0), after calling `idAllocInit(allocator, N)`, all bits at positions 0 through N-1 in the bitmap SHALL be 0 (free), all trailing bits in the last word SHALL be 1 (sentinel), the cursor SHALL be at position 0 (corresponding to ID 1), and the allocated count SHALL be 0.
+*For any* valid (N, M) pair where 0 <= M < N, after initialization: all bits in positions [0, N] are 0 (free), all trailing sentinel bits beyond N are 1, the reserved cursor is 0, the normal cursor is M+1, and allocated_count is 0.
 
 **Validates: Requirements 1.1, 1.2**
 
-### Property 2: Invalid Initialization Rejection
+### Property 2: Invalid Initialization Rejected
 
-*For any* integer N where N ≤ 0, calling `idAllocInit(allocator, N)` SHALL return an error code (-1) and leave the allocator in a non-functional state.
+*For any* (N, M) pair where N <= 0, M < 0, or M >= N, initialization SHALL return -1 and not modify the allocator state.
 
 **Validates: Requirements 1.3**
 
-### Property 3: Sequential Allocation with Wrap-Around
+### Property 3: Sequential Normal Allocation with Wrap-Around
 
-*For any* allocator state where at least one ID is free, calling `idAlloc()` SHALL return the first free ID found by scanning sequentially from the current cursor position, wrapping around to position 0 (ID 1) if the end of the range is reached before finding a free bit.
+*For any* allocator state where at least one ID in [M+1, N] is free, calling `idAlloc(alloc, 0)` SHALL return the first free ID found by scanning sequentially from the normal cursor, wrapping from N back to M+1 if the end is reached before finding a free bit. If the entire normal range is exhausted, it SHALL return -1.
 
-**Validates: Requirements 2.1, 3.1**
+**Validates: Requirements 2.1, 4.1, 7.1**
 
-### Property 4: Cursor Advancement
+### Property 4: Sequential Reserved Allocation with Wrap-Around
 
-*For any* successful allocation returning ID `k`, the cursor SHALL advance to position `(k - 1 + 1) % max_id` (i.e., the bit index immediately after the allocated ID, wrapping to 0 at the end of the range).
+*For any* allocator state where at least one ID in [0, M] is free, calling `idAlloc(alloc, 1)` SHALL return the first free ID found by scanning sequentially from the reserved cursor, wrapping from M back to 0 if the end is reached before finding a free bit. If the entire reserved range is exhausted, it SHALL return -1.
+
+**Validates: Requirements 3.1, 4.2, 7.2**
+
+### Property 5: Normal Cursor Advancement
+
+*For any* successful normal allocation returning ID k, the normal cursor SHALL advance to `(k == N) ? M+1 : k+1`.
 
 **Validates: Requirements 2.3**
 
-### Property 5: Alloc/Free Round-Trip
+### Property 6: Reserved Cursor Advancement
 
-*For any* allocator and any ID `k` returned by `idAlloc()`, the bit at position `k-1` SHALL be set (1) immediately after allocation. After calling `idFree(allocator, k)`, the bit at position `k-1` SHALL be clear (0).
+*For any* successful reserved allocation returning ID k, the reserved cursor SHALL advance to `(k == M) ? 0 : k+1`.
 
-**Validates: Requirements 2.2, 4.1**
+**Validates: Requirements 3.2**
 
-### Property 6: Exhaustion Returns -1
+### Property 7: Alloc/Free Round-Trip (Bit State)
 
-*For any* allocator with max_id = N, after exactly N successful allocations with no intervening frees, the next call to `idAlloc()` SHALL return -1.
+*For any* successfully allocated ID k, the bitmap bit at position k SHALL be 1; after freeing that ID, the bitmap bit at position k SHALL be 0.
 
-**Validates: Requirements 3.2, 7.1**
+**Validates: Requirements 2.2, 5.1**
 
-### Property 7: Recovery After Exhaustion
+### Property 8: Double-Free Detection
 
-*For any* exhausted allocator (all N IDs allocated), after freeing any single ID `k` (where 1 ≤ k ≤ N), the next call to `idAlloc()` SHALL return a valid ID (not -1), and the allocator SHALL remain in a consistent state.
-
-**Validates: Requirements 7.2**
-
-### Property 8: Out-of-Range Free Rejection
-
-*For any* allocator with max_id = N and any integer `id` where `id < 1` or `id > N`, calling `idFree(allocator, id)` SHALL return -1 (invalid ID error) and the bitmap SHALL remain unchanged.
-
-**Validates: Requirements 4.2**
-
-### Property 9: Double-Free Detection
-
-*For any* allocator and any ID in the range [1, N] that is currently free (not allocated), calling `idFree(allocator, id)` SHALL return -2 (double-free error) and the bitmap SHALL remain unchanged.
-
-**Validates: Requirements 4.3**
-
-### Property 10: Concurrent Uniqueness
-
-*For any* allocator with max_id = N and any set of concurrent `idAlloc()` calls from multiple threads, the set of successfully returned IDs (excluding -1 results) SHALL contain no duplicates—each ID is allocated to at most one caller.
+*For any* allocator state and any ID that is currently free (bit == 0), calling `idFree(alloc, id)` SHALL return -2 and leave the bitmap unchanged.
 
 **Validates: Requirements 5.3**
 
+### Property 9: Out-of-Range Free Rejected
+
+*For any* ID outside the range [0, N], calling `idFree(alloc, id)` SHALL return -1 and leave the bitmap and allocated_count unchanged.
+
+**Validates: Requirements 5.2**
+
+### Property 10: Recovery After Exhaustion
+
+*For any* range (normal or reserved) that is fully exhausted, freeing one ID within that range and then allocating from that range SHALL succeed (return a valid ID) and leave the allocator in a consistent state.
+
+**Validates: Requirements 7.3**
+
+### Property 11: Concurrent Uniqueness
+
+*For any* allocator with N+1 total IDs and any number of concurrent threads calling `idAlloc`, no two threads SHALL receive the same ID, and the total number of successful allocations SHALL not exceed N+1.
+
+**Validates: Requirements 6.3**
+
 ## Error Handling
 
-| Error Condition | Function | Return Value | Behavior |
-|----------------|----------|-------------|----------|
-| Invalid N (≤ 0) | `idAllocInit` | -1 | No state modification, allocator unusable |
-| Pool exhausted | `idAlloc` | -1 | Bitmap and cursor unchanged, allocator ready for recovery after a free |
-| ID out of range | `idFree` | -1 | No state modification |
-| Double-free | `idFree` | -2 | No state modification, bitmap unchanged |
-
-### Error Handling Strategy
-
-1. **Fail-fast validation**: Range checks and state checks execute before any atomic modification to avoid partial state changes.
-2. **No exceptions**: Pure C with integer return codes. Callers check return values.
-3. **No undefined behavior**: All atomic operations use appropriate memory ordering (`__ATOMIC_ACQUIRE` for loads, `__ATOMIC_RELEASE` for stores, `__ATOMIC_ACQ_REL` for read-modify-write, `__ATOMIC_SEQ_CST` for cursor CAS).
-4. **No runtime dynamic allocation**: The bitmap is allocated once at init time. If the caller provides a pre-allocated struct with sufficient space, no dynamic allocation occurs in alloc/free paths.
-5. **Atomic double-free detection**: The `idFree` path uses `__atomic_fetch_and` and inspects the old value. If the bit was already 0, return -2 without corrupting state. This ensures correctness even under concurrent free attempts on the same ID.
+| Scenario | Function | Behavior |
+|----------|----------|----------|
+| Invalid init params (N<=0, M<0, M>=N) | `idAllocInit` | Return -1, do not allocate memory |
+| Memory allocation failure | `idAllocInit` | Return -1 |
+| Range exhausted | `idAlloc` | Return -1, state remains consistent |
+| ID out of range [0, N] | `idFree` | Return -1, no state change |
+| Double-free (bit already 0) | `idFree` | Return -2, no state change |
+| NULL allocator pointer | All functions | Undefined behavior (caller responsibility) |
 
 ## Testing Strategy
 
-### Property-Based Testing
+### Dual Testing Approach
 
-This feature is well-suited for property-based testing because:
-- The allocator has clear input/output behavior (allocate returns an ID or -1, free returns a status code)
-- Universal properties hold across a wide range of inputs (any valid N, any allocation/free sequence)
-- The input space is large (N can be 1 to thousands, allocation/free orderings are combinatorial)
-- Core logic is pure computation (bitmap manipulation) testable independently from concurrency
+**Property-Based Tests** (custom random harness, consistent with existing `test_properties.c` pattern):
+- Each property test runs minimum 100 randomized iterations
+- Random (N, M) pairs generated per iteration
+- Random allocator states constructed via random alloc/free sequences
+- Tests tagged with property number and requirements reference
+- Library: Custom harness (no external PBT dependency, matching existing project style)
 
-**PBT Library**: [theft](https://github.com/silentbicycle/theft) (C property-based testing library)
+**Unit Tests** (example-based):
+- Specific edge cases: M=0 (single reserved ID), M=N-1 (single normal ID)
+- Boundary conditions: word-aligned boundaries, N+1 exactly fills words
+- Concrete allocation sequences verifying specific ID returns
+- Integration: mixed reserved/normal allocations on same bitmap
 
-**Configuration**: Each property test runs a minimum of 100 iterations with randomized inputs.
+**Concurrent Tests**:
+- Multi-threaded allocation stress test (Property 11)
+- Mixed alloc/free from multiple threads
+- Verify no duplicate IDs and consistent allocated_count
 
-**Tag format**: Each test is tagged with:
-```c
-/* Feature: bitmap-id-allocator, Property N: <property title> */
-```
+### Test Configuration
 
-### Unit Tests (Example-Based)
-
-| Test Case | Validates |
-|-----------|-----------|
-| Init with N=1, allocate, verify ID=1 returned | Req 1.1, 2.1 |
-| Init with N=64 (word boundary), allocate all, verify sequential IDs | Req 2.1 |
-| Init with N=0, verify error return -1 | Req 1.3 |
-| Init with N=-5, verify error return -1 | Req 1.3 |
-| Allocate all N IDs sequentially, verify 1..N returned in order | Req 2.1, 2.3 |
-| Allocate all N, then allocate one more, verify -1 | Req 3.2, 7.1 |
-| Allocate half, free first, allocate remaining, verify wrap-around finds freed ID | Req 3.1 |
-| Free ID 0 (out of range low), verify -1 | Req 4.2 |
-| Free ID N+1 (out of range high), verify -1 | Req 4.2 |
-| Free ID INT_MIN (extreme negative), verify -1 | Req 4.2 |
-| Allocate ID, free it, free again, verify -2 | Req 4.3 |
-| Allocate all, free one, allocate, verify recovery returns valid ID | Req 7.2 |
-
-### Concurrency Tests
-
-| Test Case | Validates |
-|-----------|-----------|
-| Spawn T threads each calling `idAlloc()`, total calls = N, verify no duplicate IDs | Req 5.3 |
-| Spawn T threads interleaving alloc/free randomly, verify bitmap popcount matches allocated_count | Req 5.1, 5.2 |
-| Stress test: many threads allocating until exhaustion, verify exactly N total successes | Req 5.3, 7.1 |
-| Concurrent free of same ID from two threads, verify exactly one gets success (0) and one gets double-free (-2) | Req 4.3, 5.1 |
-
-### Test Organization
-
-```
-tests/
-├── test_init.c          # Initialization and invalid-config tests
-├── test_alloc.c         # Sequential allocation tests
-├── test_free.c          # Deallocation and error handling tests
-├── test_wraparound.c    # Wrap-around behavior tests
-├── test_exhaustion.c    # Exhaustion and recovery tests
-├── test_concurrent.c    # Multi-threaded correctness tests
-└── test_properties.c    # Property-based tests (all 10 properties)
-```
+- Minimum 100 iterations per property test (PBT_ITERATIONS = 100)
+- Concurrent tests: 50 iterations with 2-16 threads (PBT_ITERATIONS_P8 = 50)
+- Tag format: `/* Feature: bitmap-id-allocator, Property N: [title] */`
+- Build: Extend existing Makefile with new test targets

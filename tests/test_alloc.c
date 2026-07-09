@@ -1,139 +1,130 @@
-/*
- * test_alloc.c - Sequential allocation tests
+/**
+ * test_alloc.c — Basic allocation tests for bitmap ID allocator with reserved range.
  *
- * Tests:
- *   - N=1: single alloc returns 1, second alloc returns -1
- *   - Sequential alloc of all N IDs returns exactly 1..N in order
- *   - Exhaustion: after allocating all N IDs, next call returns -1
+ * Tests normal and reserved allocation, sequential ordering, and exhaustion.
  */
+#include "../pidLib.h"
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
-#include <assert.h>
-#include "../pidLib.h"
 
-static void test_alloc_n1(void)
+static void test_normal_alloc_range(void)
 {
     idBitMap alloc;
-    int rc = idAllocInit(&alloc, 1);
-    assert(rc == 0);
+    int ret = idAllocInit(&alloc, 100, 10);
+    assert(ret == 0);
 
-    int id = idAlloc(&alloc);
-    assert(id == 1 && "First alloc with N=1 should return 1");
-
-    int id2 = idAlloc(&alloc);
-    assert(id2 == -1 && "Second alloc with N=1 should return -1 (exhausted)");
-
-    free(alloc.bitmap);
-    printf("  PASS: test_alloc_n1\n");
-}
-
-static void test_alloc_sequential_n64(void)
-{
-    idBitMap alloc;
-    int rc = idAllocInit(&alloc, 64);
-    assert(rc == 0);
-
-    for (int i = 1; i <= 64; i++) {
-        int id = idAlloc(&alloc);
-        assert(id == i && "Sequential alloc should return IDs 1..N in order");
+    /* Normal allocation should return IDs in [11, 100] */
+    for (int i = 0; i < 10; i++) {
+        int id = idAlloc(&alloc, 0);
+        assert(id >= 11 && id <= 100);
     }
 
-    /* Verify exhaustion */
-    int id = idAlloc(&alloc);
-    assert(id == -1 && "After allocating all 64 IDs, next should return -1");
-
     free(alloc.bitmap);
-    printf("  PASS: test_alloc_sequential_n64\n");
+    printf("  PASS: normal alloc returns IDs in [11, 100]\n");
 }
 
-static void test_alloc_sequential_n65(void)
+static void test_reserved_alloc_range(void)
 {
     idBitMap alloc;
-    int rc = idAllocInit(&alloc, 65);
-    assert(rc == 0);
+    int ret = idAllocInit(&alloc, 100, 10);
+    assert(ret == 0);
 
-    for (int i = 1; i <= 65; i++) {
-        int id = idAlloc(&alloc);
-        assert(id == i && "Sequential alloc should return IDs 1..N in order");
+    /* Reserved allocation should return IDs in [0, 10] */
+    for (int i = 0; i < 5; i++) {
+        int id = idAlloc(&alloc, 1);
+        assert(id >= 0 && id <= 10);
     }
 
-    /* Verify exhaustion */
-    int id = idAlloc(&alloc);
-    assert(id == -1 && "After allocating all 65 IDs, next should return -1");
-
     free(alloc.bitmap);
-    printf("  PASS: test_alloc_sequential_n65\n");
+    printf("  PASS: reserved alloc returns IDs in [0, 10]\n");
 }
 
-static void test_alloc_sequential_n128(void)
+static void test_sequential_normal(void)
 {
     idBitMap alloc;
-    int rc = idAllocInit(&alloc, 128);
-    assert(rc == 0);
+    int ret = idAllocInit(&alloc, 100, 10);
+    assert(ret == 0);
 
-    for (int i = 1; i <= 128; i++) {
-        int id = idAlloc(&alloc);
-        assert(id == i && "Sequential alloc should return IDs 1..N in order");
+    /* Allocate all normal IDs — should come in order 11, 12, ..., 100 */
+    int normal_count = 100 - 10; /* 90 IDs */
+    for (int i = 0; i < normal_count; i++) {
+        int id = idAlloc(&alloc, 0);
+        assert(id == 11 + i);
     }
 
-    /* Verify exhaustion */
-    int id = idAlloc(&alloc);
-    assert(id == -1 && "After allocating all 128 IDs, next should return -1");
-
     free(alloc.bitmap);
-    printf("  PASS: test_alloc_sequential_n128\n");
+    printf("  PASS: sequential normal allocation in order\n");
 }
 
-static void test_alloc_sequential_n100(void)
+static void test_sequential_reserved(void)
 {
     idBitMap alloc;
-    int rc = idAllocInit(&alloc, 100);
-    assert(rc == 0);
+    int ret = idAllocInit(&alloc, 100, 10);
+    assert(ret == 0);
 
-    for (int i = 1; i <= 100; i++) {
-        int id = idAlloc(&alloc);
-        assert(id == i && "Sequential alloc should return IDs 1..N in order");
-    }
-
-    /* Verify exhaustion */
-    int id = idAlloc(&alloc);
-    assert(id == -1 && "After allocating all 100 IDs, next should return -1");
-
-    free(alloc.bitmap);
-    printf("  PASS: test_alloc_sequential_n100\n");
-}
-
-static void test_alloc_exhaustion_returns_minus1(void)
-{
-    idBitMap alloc;
-    int rc = idAllocInit(&alloc, 10);
-    assert(rc == 0);
-
-    /* Allocate all 10 */
-    for (int i = 1; i <= 10; i++) {
-        int id = idAlloc(&alloc);
+    /* Allocate all reserved IDs — should come in order 0, 1, ..., 10 */
+    int reserved_count = 10 + 1; /* 11 IDs */
+    for (int i = 0; i < reserved_count; i++) {
+        int id = idAlloc(&alloc, 1);
         assert(id == i);
     }
 
-    /* Multiple calls after exhaustion should all return -1 */
-    for (int i = 0; i < 5; i++) {
-        int id = idAlloc(&alloc);
-        assert(id == -1 && "Exhausted allocator should consistently return -1");
+    free(alloc.bitmap);
+    printf("  PASS: sequential reserved allocation in order\n");
+}
+
+static void test_exhaustion_normal(void)
+{
+    idBitMap alloc;
+    int ret = idAllocInit(&alloc, 100, 10);
+    assert(ret == 0);
+
+    /* Exhaust normal range */
+    int normal_count = 100 - 10; /* 90 IDs: [11..100] */
+    for (int i = 0; i < normal_count; i++) {
+        int id = idAlloc(&alloc, 0);
+        assert(id != -1);
     }
 
+    /* Next normal alloc should return -1 */
+    int id = idAlloc(&alloc, 0);
+    assert(id == -1);
+
     free(alloc.bitmap);
-    printf("  PASS: test_alloc_exhaustion_returns_minus1\n");
+    printf("  PASS: normal range exhaustion returns -1\n");
+}
+
+static void test_exhaustion_reserved(void)
+{
+    idBitMap alloc;
+    int ret = idAllocInit(&alloc, 100, 10);
+    assert(ret == 0);
+
+    /* Exhaust reserved range */
+    int reserved_count = 10 + 1; /* 11 IDs: [0..10] */
+    for (int i = 0; i < reserved_count; i++) {
+        int id = idAlloc(&alloc, 1);
+        assert(id != -1);
+    }
+
+    /* Next reserved alloc should return -1 */
+    int id = idAlloc(&alloc, 1);
+    assert(id == -1);
+
+    free(alloc.bitmap);
+    printf("  PASS: reserved range exhaustion returns -1\n");
 }
 
 int main(void)
 {
-    printf("test_alloc: Running sequential allocation tests...\n");
-    test_alloc_n1();
-    test_alloc_sequential_n64();
-    test_alloc_sequential_n65();
-    test_alloc_sequential_n128();
-    test_alloc_sequential_n100();
-    test_alloc_exhaustion_returns_minus1();
-    printf("test_alloc: ALL PASSED\n");
+    printf("=== test_alloc ===\n");
+    test_normal_alloc_range();
+    test_reserved_alloc_range();
+    test_sequential_normal();
+    test_sequential_reserved();
+    test_exhaustion_normal();
+    test_exhaustion_reserved();
+    printf("=== ALL PASSED ===\n");
     return 0;
 }

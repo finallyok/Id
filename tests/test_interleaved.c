@@ -1,162 +1,162 @@
-/*
- * test_interleaved.c - Interleaved alloc/free concurrency test
+/**
+ * test_interleaved.c — Interleaved alloc/free tests for bitmap ID allocator.
  *
- * Spawns T threads, each performing a mixed sequence of alloc and free
- * operations. After all threads complete, verifies bitmap consistency:
- *   popcount(valid bitmap bits) == allocated_count == total IDs still held
- *
- * Requirements: 5.1, 5.2
+ * Spawns threads doing mixed alloc/free on both ranges and verifies
+ * that bitmap popcount matches allocated_count at the end.
  */
+#include "../pidLib.h"
+#include <assert.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <assert.h>
 #include <pthread.h>
-#include "../pidLib.h"
 
-#define MAX_ID       200
 #define NUM_THREADS  8
-#define ITERATIONS   100
+#define OPS_PER_THREAD 500
 
-/* Per-thread state: tracks which IDs this thread currently holds */
 typedef struct {
-    idBitMap *allocator;
-    int held_ids[ITERATIONS];  /* IDs currently held (0 means slot is empty) */
-    int held_count;            /* Number of IDs currently held */
-    int thread_idx;
-} ThreadArg;
+    idBitMap *alloc;
+    unsigned int seed;
+} thread_arg_t;
 
-static void *thread_func(void *arg)
+static void *interleaved_thread(void *arg)
 {
-    ThreadArg *ta = (ThreadArg *)arg;
-    idBitMap *alloc = ta->allocator;
+    thread_arg_t *ta = (thread_arg_t *)arg;
+    unsigned int seed = ta->seed;
+    int held_ids[OPS_PER_THREAD];
+    int held_count = 0;
 
-    ta->held_count = 0;
-    memset(ta->held_ids, 0, sizeof(ta->held_ids));
+    for (int i = 0; i < OPS_PER_THREAD; i++) {
+        int action = rand_r(&seed) % 3; /* 0,1 = alloc, 2 = free */
+        int isReserve = rand_r(&seed) % 2;
 
-    for (int i = 0; i < ITERATIONS; i++) {
-        /*
-         * Deterministic pattern: free every 3rd iteration (when i % 3 == 2),
-         * allocate otherwise. This gives roughly 2/3 allocs and 1/3 frees,
-         * ensuring threads end up holding some IDs at the end.
-         */
-        if (i % 3 == 2) {
-            /* Free the most recently held ID, if we have one */
-            if (ta->held_count > 0) {
-                int idx = ta->held_count - 1;
-                int id = ta->held_ids[idx];
-                int ret = idFree(alloc, id);
-                /* Free should succeed since we own this ID */
-                assert(ret == 0);
-                ta->held_ids[idx] = 0;
-                ta->held_count--;
+        if (action <= 1 || held_count == 0) {
+            /* Allocate */
+            int id = idAlloc(ta->alloc, isReserve);
+            if (id != -1) {
+                held_ids[held_count++] = id;
             }
         } else {
-            /* Allocate */
-            int id = idAlloc(alloc);
-            if (id > 0) {
-                ta->held_ids[ta->held_count] = id;
-                ta->held_count++;
-            }
+            /* Free a random held ID */
+            int idx = rand_r(&seed) % held_count;
+            int id = held_ids[idx];
+            int ret = idFree(ta->alloc, id);
+            assert(ret == 0);
+            /* Remove from held list */
+            held_ids[idx] = held_ids[--held_count];
         }
+    }
+
+    /* Free all remaining held IDs */
+    for (int i = 0; i < held_count; i++) {
+        int ret = idFree(ta->alloc, held_ids[i]);
+        assert(ret == 0);
     }
 
     return NULL;
 }
 
-/*
- * Count the number of set bits in the bitmap, restricted to valid
- * bit positions [0, max_id - 1]. Trailing sentinel bits are excluded.
- */
-static unsigned int bitmap_popcount_valid(const idBitMap *alloc)
+static unsigned int popcount_bitmap(const idBitMap *alloc)
 {
     unsigned int count = 0;
-    unsigned int max_id = alloc->max_id;
-    unsigned int num_words = alloc->num_words;
+    for (unsigned int i = 0; i <= alloc->max_id; i++) {
+        unsigned int word_idx = i / BITS_PER_WORD;
+        unsigned int bit_pos = i % BITS_PER_WORD;
+        if (alloc->bitmap[word_idx] & (1UL << bit_pos))
+            count++;
+    }
+    return count;
+}
 
-    for (unsigned int w = 0; w < num_words; w++) {
-        unsigned long word = alloc->bitmap[w];
+static void test_interleaved_consistency(void)
+{
+    idBitMap alloc;
+    int N = 200, M = 50;
+    int ret = idAllocInit(&alloc, N, M);
+    assert(ret == 0);
 
-        /* For the last word, mask out sentinel/trailing bits */
-        if (w == num_words - 1) {
-            unsigned int valid_bits_in_last = max_id % BITS_PER_WORD;
-            if (valid_bits_in_last != 0) {
-                /* Keep only bits [0, valid_bits_in_last - 1] */
-                unsigned long valid_mask = (1UL << valid_bits_in_last) - 1;
-                word &= valid_mask;
-            }
-            /* If valid_bits_in_last == 0, the entire last word is valid */
-        }
+    pthread_t threads[NUM_THREADS];
+    thread_arg_t args[NUM_THREADS];
 
-        /* Use __builtin_popcountl for unsigned long */
-        count += (unsigned int)__builtin_popcountl(word);
+    for (int i = 0; i < NUM_THREADS; i++) {
+        args[i].alloc = &alloc;
+        args[i].seed = (unsigned int)(i * 12345 + 6789);
+        pthread_create(&threads[i], NULL, interleaved_thread, &args[i]);
     }
 
-    return count;
+    for (int i = 0; i < NUM_THREADS; i++) {
+        pthread_join(threads[i], NULL);
+    }
+
+    /* After all threads join and free their held IDs, everything should be free */
+    unsigned int bitmap_set = popcount_bitmap(&alloc);
+    unsigned int alloc_count = alloc.allocated_count;
+
+    assert(bitmap_set == alloc_count);
+    /* Since all threads freed their held IDs, both should be 0 */
+    assert(bitmap_set == 0);
+    assert(alloc_count == 0);
+
+    free(alloc.bitmap);
+    printf("  PASS: interleaved alloc/free — popcount == allocated_count == 0\n");
+}
+
+static void test_interleaved_partial(void)
+{
+    /*
+     * Same as above but threads do NOT free their remaining IDs.
+     * We just check popcount == allocated_count.
+     */
+    idBitMap alloc;
+    int N = 200, M = 50;
+    int ret = idAllocInit(&alloc, N, M);
+    assert(ret == 0);
+
+    /* Simpler version: use a single thread doing interleaved ops */
+    unsigned int seed = 42;
+    int held_ids[1024];
+    int held_count = 0;
+
+    for (int i = 0; i < 1000; i++) {
+        int action = rand_r(&seed) % 3;
+        int isReserve = rand_r(&seed) % 2;
+
+        if (action <= 1 || held_count == 0) {
+            int id = idAlloc(&alloc, isReserve);
+            if (id != -1) {
+                held_ids[held_count++] = id;
+            }
+        } else {
+            int idx = rand_r(&seed) % held_count;
+            int id = held_ids[idx];
+            ret = idFree(&alloc, id);
+            assert(ret == 0);
+            held_ids[idx] = held_ids[--held_count];
+        }
+    }
+
+    /* Verify popcount matches allocated_count */
+    unsigned int bitmap_set = popcount_bitmap(&alloc);
+    unsigned int alloc_count = alloc.allocated_count;
+    assert(bitmap_set == alloc_count);
+
+    /* Also verify popcount matches held_count */
+    assert(bitmap_set == (unsigned int)held_count);
+
+    /* Cleanup */
+    for (int i = 0; i < held_count; i++) {
+        idFree(&alloc, held_ids[i]);
+    }
+
+    free(alloc.bitmap);
+    printf("  PASS: interleaved partial — popcount == allocated_count == held\n");
 }
 
 int main(void)
 {
-    idBitMap allocator;
-    int ret;
-
-    ret = idAllocInit(&allocator, MAX_ID);
-    assert(ret == 0);
-
-    pthread_t threads[NUM_THREADS];
-    ThreadArg args[NUM_THREADS];
-
-    /* Launch threads */
-    for (int t = 0; t < NUM_THREADS; t++) {
-        args[t].allocator = &allocator;
-        args[t].thread_idx = t;
-        ret = pthread_create(&threads[t], NULL, thread_func, &args[t]);
-        assert(ret == 0);
-    }
-
-    /* Wait for all threads to finish */
-    for (int t = 0; t < NUM_THREADS; t++) {
-        pthread_join(threads[t], NULL);
-    }
-
-    /* Verification: count IDs still held across all threads */
-    int total_held = 0;
-    for (int t = 0; t < NUM_THREADS; t++) {
-        total_held += args[t].held_count;
-    }
-
-    /* Compute popcount of valid bits in the bitmap */
-    unsigned int popcount = bitmap_popcount_valid(&allocator);
-
-    /* Read allocated_count */
-    unsigned int alloc_count;
-    __atomic_load(&allocator.allocated_count, &alloc_count, __ATOMIC_SEQ_CST);
-
-    printf("test_interleaved: total_held=%d, popcount=%u, allocated_count=%u\n",
-           total_held, popcount, alloc_count);
-
-    /* Verify consistency */
-    assert(popcount == alloc_count);
-    assert(popcount == (unsigned int)total_held);
-
-    /* Additional sanity: all held IDs should be in valid range and marked allocated */
-    for (int t = 0; t < NUM_THREADS; t++) {
-        for (int i = 0; i < args[t].held_count; i++) {
-            int id = args[t].held_ids[i];
-            assert(id >= 1 && (unsigned int)id <= allocator.max_id);
-
-            /* Verify the bit is set for this ID */
-            unsigned int bit_idx = (unsigned int)(id - 1);
-            unsigned int word_idx = bit_idx / BITS_PER_WORD;
-            unsigned int bit_pos = bit_idx % BITS_PER_WORD;
-            unsigned long mask = 1UL << bit_pos;
-            assert(allocator.bitmap[word_idx] & mask);
-        }
-    }
-
-    /* Cleanup */
-    free(allocator.bitmap);
-
-    printf("test_interleaved: PASS\n");
+    printf("=== test_interleaved ===\n");
+    test_interleaved_consistency();
+    test_interleaved_partial();
+    printf("=== ALL PASSED ===\n");
     return 0;
 }
