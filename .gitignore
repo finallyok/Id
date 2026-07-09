@@ -1,0 +1,12 @@
+# Compiled object files
+*.o
+
+# Test binaries
+tests/test_init
+tests/test_alloc
+tests/test_free
+tests/test_wraparound
+tests/test_exhaustion
+tests/test_concurrent
+tests/test_interleaved
+tests/test_properties
