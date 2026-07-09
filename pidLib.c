@@ -100,10 +100,8 @@ int idAlloc(idBitMap *allocator)
         }
     }
 
-    /* Phase 2: Wrap-around — acquire spinlock, reset last to 0, release spinlock */
-    spinLock(&allocator->lock);
+    /* Phase 2: Wrap-around — reset last to 0 atomically */
     __atomic_store_n(&allocator->last, 0, __ATOMIC_SEQ_CST);
-    spinUnlock(&allocator->lock);
 
     /* Re-check exhaustion after wrap (another thread may have exhausted the pool) */
     __atomic_load(&allocator->allocated_count, &count, __ATOMIC_SEQ_CST);
