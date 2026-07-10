@@ -10,3 +10,7 @@ tests/test_exhaustion
 tests/test_concurrent
 tests/test_interleaved
 tests/test_properties
+tests/test_hash_init
+tests/test_hash_ops
+tests/test_hash_properties
+tests/test_hash_concurrent
