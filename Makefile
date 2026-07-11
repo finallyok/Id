@@ -1,6 +1,6 @@
 CC      = gcc
-CFLAGS  = -std=c11 -Wall -Wextra -pthread
-LDFLAGS = -pthread
+CFLAGS  = -std=c11 -D_GNU_SOURCE -Wall -Wextra -pthread
+LDFLAGS = -pthread -lurcu
 
 SRCS    = pidLib.c spinlock_stub.c idHashLookup.c
 OBJS    = $(SRCS:.c=.o)

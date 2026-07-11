@@ -154,8 +154,10 @@ static void test_property_3(void)
         assert(ptr != NULL);
 
         /* Lookup must find it (hash function must be consistent) */
+        idHashReadLock();
         void *found = idHashLookup(&ht, id);
         assert(found == ptr);
+        idHashReadUnlock();
 
         idHashDestroy(&ht);
     }
@@ -207,10 +209,12 @@ static void test_property_4(void)
         }
 
         /* Verify each lookup returns the same pointer as insert */
+        idHashReadLock();
         for (int i = 0; i < count; i++) {
             void *found = idHashLookup(&ht, ids[i]);
             assert(found == ptrs[i]);
         }
+        idHashReadUnlock();
 
         idHashDestroy(&ht);
     }
@@ -246,8 +250,10 @@ static void test_property_5(void)
         assert(duplicate == NULL);
 
         /* Original pointer must still be retrievable via lookup */
+        idHashReadLock();
         void *found = idHashLookup(&ht, id);
         assert(found == original);
+        idHashReadUnlock();
 
         idHashDestroy(&ht);
     }
@@ -304,8 +310,10 @@ static void test_property_6(void)
             } while (is_inserted);
 
             /* Lookup of a non-inserted ID must return NULL */
+            idHashReadLock();
             void *found = idHashLookup(&ht, id);
             assert(found == NULL);
+            idHashReadUnlock();
         }
 
         idHashDestroy(&ht);
@@ -360,8 +368,10 @@ static void test_property_7(void)
             int rm_ret = idHashRemove(&ht, ids[i]);
             assert(rm_ret == 0);
 
+            idHashReadLock();
             void *found = idHashLookup(&ht, ids[i]);
             assert(found == NULL);
+            idHashReadUnlock();
         }
 
         /* Test removing an ID that was never inserted: should return -1 */
@@ -413,33 +423,44 @@ typedef struct {
 static void *thread_insert(void *arg)
 {
     thread_ctx_t *ctx = (thread_ctx_t *)arg;
+    idHashThreadRegister();
     for (int i = 0; i < ctx->count; i++) {
         void *ptr = idHashInsert(ctx->ht, ctx->ids[i]);
         if (ptr == NULL) {
             ctx->success = -1;
+            idHashThreadUnregister();
             return NULL;
         }
         ctx->ptrs[i] = ptr;
     }
     ctx->success = 0;
+    idHashThreadUnregister();
     return NULL;
 }
 
 static void *thread_lookup(void *arg)
 {
     thread_ctx_t *ctx = (thread_ctx_t *)arg;
+    idHashThreadRegister();
+    idHashReadLock();
     for (int i = 0; i < ctx->total_count; i++) {
         void *found = idHashLookup(ctx->ht, ctx->all_ids[i]);
         if (found == NULL) {
             ctx->success = -1;
+            idHashReadUnlock();
+            idHashThreadUnregister();
             return NULL;
         }
         if (found != ctx->all_ptrs[i]) {
             ctx->success = -2;
+            idHashReadUnlock();
+            idHashThreadUnregister();
             return NULL;
         }
     }
     ctx->success = 0;
+    idHashReadUnlock();
+    idHashThreadUnregister();
     return NULL;
 }
 
@@ -496,12 +517,14 @@ static void test_property_8(void)
 
         /* Verify total inserted count: every ID should be findable */
         int verified_count = 0;
+        idHashReadLock();
         for (int i = 0; i < total_ids; i++) {
             void *found = idHashLookup(&ht, all_ids[i]);
             assert(found != NULL);
             assert(found == all_ptrs[i]);
             verified_count++;
         }
+        idHashReadUnlock();
         assert(verified_count == total_ids);
 
         /* Phase 2: All threads lookup all IDs concurrently (verify non-NULL and correct pointer) */
@@ -531,6 +554,7 @@ static void test_property_8(void)
 
 int main(void)
 {
+    idHashThreadRegister();
     pbt_srand(54321);
 
     printf("=== test_hash_properties ===\n");
@@ -543,5 +567,7 @@ int main(void)
     test_property_7();
     test_property_8();
     printf("=== ALL PASSED ===\n");
+
+    idHashThreadUnregister();
     return 0;
 }
