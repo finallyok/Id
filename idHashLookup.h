@@ -22,7 +22,7 @@ typedef struct idHashEntry {
 
 /* A single bucket: spinlock + list head */
 typedef struct idHashBucket {
-    int             lock;           /* Atomic spinlock (0 = unlocked) */
+    int             lock;           /* Atomic spinlock (0 = unlocked), writers only */
     idHashEntry    *head;           /* Head of singly-linked list */
 } idHashBucket;
 
@@ -35,37 +35,46 @@ typedef struct idHashTable {
 
 /**
  * Initialize hash table with 2^bits buckets and fixed object size.
- * Returns 0 on success.
- * Returns -1 if bits is 0 or > 30.
- * Returns -2 if memory allocation fails.
+ * Also initializes the epoch-based reclamation subsystem.
+ * Returns 0 on success, -1 if bits invalid, -2 if alloc fails.
  */
 int idHashInit(idHashTable *ht, unsigned int bits, size_t obj_size);
 
 /**
  * Insert a new entry for the given ID.
- * Allocates an Entry and an object of obj_size bytes.
- * Returns pointer to the new object (caller populates contents).
- * Returns NULL if ID already exists or allocation fails.
+ * Returns pointer to new object, or NULL if duplicate/alloc failure.
+ * Writers serialize per-bucket with spinlock.
  */
 void *idHashInsert(idHashTable *ht, unsigned long id);
 
 /**
- * Look up an entry by ID.
- * Returns pointer to the associated object, or NULL if not found.
+ * Look up an entry by ID (lock-free reader path).
+ * Caller must bracket with idHashReadLock/idHashReadUnlock.
+ * Returned pointer valid only within the read-side critical section.
  */
 void *idHashLookup(idHashTable *ht, unsigned long id);
 
 /**
- * Remove an entry by ID.
- * Frees the object and the Entry node.
- * Returns 0 on success, -1 if ID not found.
+ * Remove an entry by ID. Defers freeing until grace period completes.
+ * Returns 0 on success, -1 if not found.
  */
 int idHashRemove(idHashTable *ht, unsigned long id);
 
 /**
- * Destroy the hash table: free all entries, objects, and the bucket array.
- * After this call, the idHashTable structure is invalid.
+ * Destroy the hash table. Must not be called while readers active.
  */
 void idHashDestroy(idHashTable *ht);
+
+/**
+ * Read-side lock/unlock (epoch-based, very cheap).
+ */
+void idHashReadLock(void);
+void idHashReadUnlock(void);
+
+/**
+ * Thread registration (required before any hash table operation).
+ */
+void idHashThreadRegister(void);
+void idHashThreadUnregister(void);
 
 #endif /* IDHASHLOOKUP_H */

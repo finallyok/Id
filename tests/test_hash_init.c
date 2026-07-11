@@ -132,6 +132,8 @@ static void test_destroy_state(void)
 
 int main(void)
 {
+    idHashThreadRegister();
+
     printf("=== test_hash_init ===\n");
     test_init_bits_1();
     test_init_bits_6();
@@ -141,5 +143,7 @@ int main(void)
     test_destroy_frees_entries();
     test_destroy_state();
     printf("=== ALL PASSED ===\n");
+
+    idHashThreadUnregister();
     return 0;
 }

@@ -2,7 +2,7 @@ CC      = gcc
 CFLAGS  = -std=c11 -Wall -Wextra -pthread
 LDFLAGS = -pthread
 
-SRCS    = pidLib.c spinlock_stub.c idHashLookup.c
+SRCS    = pidLib.c spinlock_stub.c idHashLookup.c epoch_rcu.c
 OBJS    = $(SRCS:.c=.o)
 
 TEST_DIR   = tests
